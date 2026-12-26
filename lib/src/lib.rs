@@ -23,6 +23,9 @@ const CUT: &str = "речь попала на край записи. Скажи�
 fn speech(pcm: &[i16]) -> Result<Speech, &'static str> {
     const BLOCK: usize = 320;
     const GAP: usize = 25;
+    // Тихая комната даёт уровень 2 без усиления микрофона и около 7 с усилением 12 дБ.
+    const FLOOR: f32 = 24.0;
+    const AUDIBLE: f32 = 40.0;
     let rms: Vec<_> = pcm
         .chunks_exact(BLOCK)
         .map(|frame| {
@@ -32,7 +35,7 @@ fn speech(pcm: &[i16]) -> Result<Speech, &'static str> {
     let mut sorted = rms.clone();
     sorted.sort_by(f32::total_cmp);
     let peak = sorted[sorted.len() * 95 / 100];
-    let threshold = (sorted[sorted.len() / 5] * 2.4).max(80.0).max(peak * 0.07);
+    let threshold = (sorted[sorted.len() / 5] * 2.4).max(FLOOR).max(peak * 0.07);
     let mut groups: Vec<(usize, usize)> = vec![];
     for (i, _) in rms.windows(3).enumerate().filter(|(_, frame)| frame.iter().filter(|&&v| v >= threshold).count() >= 2) {
         match groups.last_mut() {
@@ -43,7 +46,7 @@ fn speech(pcm: &[i16]) -> Result<Speech, &'static str> {
     let energy = |&(first, last): &(usize, usize)| rms[first..=last].iter().map(|v| v * v).sum::<f32>();
     let (first, last) = groups
         .into_iter()
-        .filter(|(first, last)| *last >= first + 6)
+        .filter(|&(first, last)| last >= first + 6 && rms[first..=last].iter().any(|&v| v >= AUDIBLE))
         .max_by(|a, b| energy(a).total_cmp(&energy(b)))
         .ok_or(TOO_QUIET)?;
     let start = first.saturating_sub(1) * BLOCK;
@@ -333,6 +336,17 @@ mod tests {
         // «Окей ... Джарвис» с паузой между словами остаётся одной фразой
         let two = speech(&clip(60, &[(900, 300, 5000.0), (1500, 500, 5000.0)])).ok().unwrap();
         assert!(two.start <= 900 * 16 && two.end >= 2000 * 16);
+    }
+
+    /// Микрофон без усиления: фраза тихая, но в тихой комнате хорошо различима.
+    #[test]
+    fn a_quiet_but_clean_phrase_is_found() {
+        let loud = speech(&clip(3, &[(1200, 700, 5000.0)])).ok().unwrap();
+        let quiet = speech(&clip(3, &[(1200, 700, 80.0)])).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((quiet.start, quiet.end), (loud.start, loud.end));
+        // Шорох на том же уровне, что и фон, речью не становится.
+        assert_eq!(speech(&clip(3, &[(1200, 700, 30.0)])).err(), Some(TOO_QUIET));
+        assert_eq!(speech(&clip(60, &[(1200, 700, 80.0)])).err(), Some(TOO_QUIET));
     }
 
     #[test]
