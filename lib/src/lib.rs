@@ -15,8 +15,14 @@ struct Speech {
     end: usize,
 }
 
-fn speech(pcm: &[i16]) -> Option<Speech> {
+const TOO_QUIET: &str = "не слышно речи. Скажите фразу громче или подойдите ближе к колонке";
+const CUT: &str = "речь попала на край записи. Скажите фразу с короткой паузой до и после";
+
+/// Сама фраза в записи. Щелчок кнопки в начале, стук или шум в конце речью не считаются:
+/// звук делится на куски по тишине от полсекунды, и берётся самый громкий из длинных.
+fn speech(pcm: &[i16]) -> Result<Speech, &'static str> {
     const BLOCK: usize = 320;
+    const GAP: usize = 25;
     let rms: Vec<_> = pcm
         .chunks_exact(BLOCK)
         .map(|frame| {
@@ -27,17 +33,41 @@ fn speech(pcm: &[i16]) -> Option<Speech> {
     sorted.sort_by(f32::total_cmp);
     let peak = sorted[sorted.len() * 95 / 100];
     let threshold = (sorted[sorted.len() / 5] * 2.4).max(80.0).max(peak * 0.07);
-    let mut active = rms.windows(3).enumerate().filter_map(|(i, frame)| {
-        (frame.iter().filter(|&&v| v >= threshold).count() >= 2).then_some(i + 1)
-    });
-    let first = active.next()?;
-    let last = active.last().unwrap_or(first);
+    let mut groups: Vec<(usize, usize)> = vec![];
+    for (i, _) in rms.windows(3).enumerate().filter(|(_, frame)| frame.iter().filter(|&&v| v >= threshold).count() >= 2) {
+        match groups.last_mut() {
+            Some((_, last)) if i + 1 - *last < GAP => *last = i + 1,
+            _ => groups.push((i + 1, i + 1)),
+        }
+    }
+    let energy = |&(first, last): &(usize, usize)| rms[first..=last].iter().map(|v| v * v).sum::<f32>();
+    let (first, last) = groups
+        .into_iter()
+        .filter(|(first, last)| *last >= first + 6)
+        .max_by(|a, b| energy(a).total_cmp(&energy(b)))
+        .ok_or(TOO_QUIET)?;
     let start = first.saturating_sub(1) * BLOCK;
     let end = (last + 2) * BLOCK;
-    if last < first + 6 || start < BLOCK || end + BLOCK * 2 > pcm.len() {
-        return None;
+    if start < BLOCK || end + BLOCK * 2 > pcm.len() {
+        return Err(CUT);
     }
-    Some(Speech { start, end })
+    Ok(Speech { start, end })
+}
+
+/// Все неудачные записи сразу: иначе человек переписывает первую, а мешают и остальные.
+fn phrases(clips: &[Vec<i16>]) -> Result<Vec<Speech>, String> {
+    let mut found = vec![];
+    let mut bad: Vec<(usize, &str)> = vec![];
+    for (i, clip) in clips.iter().enumerate() {
+        match speech(clip) {
+            Ok(value) => found.push(value),
+            Err(reason) => bad.push((i + 1, reason)),
+        }
+    }
+    let Some(&(number, reason)) = bad.first() else { return Ok(found) };
+    let rest: Vec<_> = bad[1..].iter().map(|(n, _)| n.to_string()).collect();
+    let rest = if rest.is_empty() { String::new() } else { format!(" Ещё не подошли: {}.", rest.join(", ")) };
+    Err(format!("«Фраза {number}» — {reason}.{rest}"))
 }
 
 struct Windows {
@@ -202,9 +232,7 @@ pub fn train(features: &[u8], bytes: &[u8]) -> Result<Vec<u8>, String> {
                 .collect()
         })
         .collect();
-    let speech: Vec<_> = clips[..POSITIVES].iter().enumerate().map(|(i, clip)| {
-        speech(clip).ok_or_else(|| format!("«Фраза {}» — не удалось определить начало или конец речи. Перезапишите эту фразу один раз с короткой паузой до и после.", i + 1))
-    }).collect::<Result<_, _>>()?;
+    let speech = phrases(&clips[..POSITIVES])?;
     let seq = speech
         .iter()
         .map(|s| (s.end - s.start).div_ceil(HOP) + 1)
@@ -276,6 +304,48 @@ pub fn train(features: &[u8], bytes: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Запись 3,2 с: ровный шум и отрезки тона (начало мс, длина мс, амплитуда).
+    fn clip(noise: i32, tones: &[(usize, usize, f32)]) -> Vec<i16> {
+        let mut seed = 7i32;
+        let mut pcm: Vec<i16> = (0..SAMPLES)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                ((seed >> 16) % (noise + 1)) as i16
+            })
+            .collect();
+        for &(at, len, amp) in tones {
+            for i in at * 16..((at + len) * 16).min(SAMPLES) {
+                pcm[i] = ((i as f32 * 0.17).sin() * amp) as i16;
+            }
+        }
+        pcm
+    }
+
+    #[test]
+    fn a_click_or_a_knock_does_not_spoil_the_phrase() {
+        let phrase = (1200, 700, 5000.0);
+        let clean = speech(&clip(60, &[phrase])).ok().unwrap();
+        for extra in [(0, 60, 6000.0), (3140, 60, 6000.0), (0, 200, 1500.0), (3000, 200, 1500.0)] {
+            let got = speech(&clip(60, &[phrase, extra])).unwrap_or_else(|e| panic!("{extra:?}: {e}"));
+            assert_eq!((got.start, got.end), (clean.start, clean.end), "{extra:?}");
+        }
+        // «Окей ... Джарвис» с паузой между словами остаётся одной фразой
+        let two = speech(&clip(60, &[(900, 300, 5000.0), (1500, 500, 5000.0)])).ok().unwrap();
+        assert!(two.start <= 900 * 16 && two.end >= 2000 * 16);
+    }
+
+    #[test]
+    fn the_reason_and_every_bad_phrase_are_named() {
+        assert_eq!(speech(&clip(60, &[])).err(), Some(TOO_QUIET));
+        assert_eq!(speech(&clip(60, &[(0, 900, 5000.0)])).err(), Some(CUT));
+        assert_eq!(speech(&clip(60, &[(2500, 700, 5000.0)])).err(), Some(CUT));
+        let good = clip(60, &[(1200, 700, 5000.0)]);
+        let quiet = clip(60, &[]);
+        assert_eq!(phrases(&[good.clone(), good.clone()]).ok().unwrap().len(), 2);
+        let error = phrases(&[quiet.clone(), good, quiet.clone(), quiet]).err().unwrap();
+        assert!(error.starts_with("«Фраза 1»") && error.contains("громче") && error.ends_with("Ещё не подошли: 3, 4."), "{error}");
+    }
 
     #[test]
     fn rejects_incomplete_and_silent_enrollment() {
